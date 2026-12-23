@@ -1,0 +1,21 @@
+--- a/ledger.py
++++ b/ledger.py
+@@ -21,8 +21,9 @@
+             return "invalid"
+
+         request = (source, destination, amount)
+-        if tx_id in self._transactions:
+-            original, status = self._transactions[tx_id]
++        key = (source, tx_id)
++        if key in self._transactions:
++            original, status = self._transactions[key]
+             return status if request == original else "conflict"
+
+         if self._balances[source] >= amount:
+@@ -32,5 +33,5 @@
+         else:
+             status = "insufficient_funds"
+
+-        self._transactions[tx_id] = (request, status)
++        self._transactions[key] = (request, status)
+         return status

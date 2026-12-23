@@ -1,0 +1,15 @@
+__pycache__/
+.pytest_cache/
+.hypothesis/
+.venv/
+.harbor-venv/
+.cache/
+jobs/
+runs/
+.env
+.env.*
+!.env.example
+.aws/
+.codex/
+*.pem
+*.key

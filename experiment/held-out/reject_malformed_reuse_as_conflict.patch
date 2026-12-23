@@ -1,0 +1,11 @@
+--- a/ledger.py
++++ b/ledger.py
+@@ -18,6 +18,8 @@
+             or type(amount) is not int
+             or amount <= 0
+         ):
++            if isinstance(tx_id, str) and tx_id in self._transactions:
++                return "conflict"
+             return "invalid"
+
+         request = (source, destination, amount)

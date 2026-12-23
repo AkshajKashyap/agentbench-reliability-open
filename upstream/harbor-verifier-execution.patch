@@ -1,0 +1,246 @@
+diff --git a/src/harbor/models/trial/result.py b/src/harbor/models/trial/result.py
+index 7db962f..de674c1 100644
+--- a/src/harbor/models/trial/result.py
++++ b/src/harbor/models/trial/result.py
+@@ -15,7 +15,7 @@ from harbor.models.trial.error_policy import (
+     ErrorPolicyOverride,
+     policy_for,
+ )
+-from harbor.models.verifier.result import VerifierResult
++from harbor.models.verifier.result import VerifierExecution, VerifierResult
+
+
+ class TimingInfo(BaseModel):
+@@ -83,6 +83,9 @@ class AgentInfo(BaseModel):
+
+ class StepResult(BaseModel):
+     step_name: str
++    verifier_execution: VerifierExecution | None = Field(
++        default=None, exclude_if=lambda value: value is None
++    )
+     agent_result: AgentContext | None = None
+     verifier_result: VerifierResult | None = None
+     exception_info: ExceptionInfo | None = None
+@@ -109,6 +112,9 @@ class TrialResult(BaseModel):
+     agent_info: AgentInfo
+     agent_result: AgentContext | None = None
+     verifier_result: VerifierResult | None = None
++    verifier_execution: VerifierExecution | None = Field(
++        default=None, exclude_if=lambda value: value is None
++    )
+     verifier_environment_mode: VerifierEnvironmentMode | None = Field(
+         default=None,
+         description=(
+diff --git a/src/harbor/models/verifier/result.py b/src/harbor/models/verifier/result.py
+index 5812661..5686d9d 100644
+--- a/src/harbor/models/verifier/result.py
++++ b/src/harbor/models/verifier/result.py
+@@ -1,5 +1,16 @@
++from typing import Literal
++
+ from pydantic import BaseModel
+
+
++class VerifierExecution(BaseModel):
++    """Observation of the backend exec call, independent of reward evaluation."""
++
++    state: Literal["returned", "interrupted", "error"]
++    # The backend may report an exec/transport failure rather than a script exit.
++    return_code: int | None = None
++    error_type: str | None = None
++
++
+ class VerifierResult(BaseModel):
+     rewards: dict[str, float | int] | None = None
+diff --git a/src/harbor/trial/regrade.py b/src/harbor/trial/regrade.py
+index 2e89af4..df7301f 100644
+--- a/src/harbor/trial/regrade.py
++++ b/src/harbor/trial/regrade.py
+@@ -719,6 +719,7 @@ class RegradeTrial(Trial):
+         self.result.verifier = TimingInfo(started_at=self._now())
+         try:
+             self.result.verifier_result = await self._run_separate_verifier(
++                target=self.result,
+                 key="trial",
+                 timeout_sec=self._verifier_timeout_sec,
+                 artifacts_dir=self.paths.artifacts_dir,
+diff --git a/src/harbor/trial/single_step.py b/src/harbor/trial/single_step.py
+index 96c948d..fb2ca51 100644
+--- a/src/harbor/trial/single_step.py
++++ b/src/harbor/trial/single_step.py
+@@ -100,6 +100,7 @@ class SingleStepTrial(Trial):
+         try:
+             if mode == VerifierEnvironmentMode.SEPARATE:
+                 self.result.verifier_result = await self._run_separate_verifier(
++                    target=self.result,
+                     key="trial",
+                     timeout_sec=self._verifier_timeout_sec,
+                     artifacts_dir=self.paths.artifacts_dir,
+@@ -107,6 +108,7 @@ class SingleStepTrial(Trial):
+                 )
+             else:
+                 self.result.verifier_result = await self._run_shared_verifier(
++                    target=self.result,
+                     timeout_sec=self._verifier_timeout_sec,
+                     user=user,
+                 )
+diff --git a/src/harbor/trial/trial.py b/src/harbor/trial/trial.py
+index 7cb13b9..07b72e9 100644
+--- a/src/harbor/trial/trial.py
++++ b/src/harbor/trial/trial.py
+@@ -67,7 +67,7 @@ from harbor.models.trial.result import (
+     TimingInfo,
+     TrialResult,
+ )
+-from harbor.models.verifier.result import VerifierResult
++from harbor.models.verifier.result import VerifierExecution, VerifierResult
+ from harbor.skills import ResolvedSkill, resolve_skill_sources, resolve_skills
+ from harbor.tasks.client import TaskClient, TaskDownloadResult
+ from harbor.trial.artifact_handler import ArtifactHandler
+@@ -934,6 +934,7 @@ class Trial(ABC):
+
+             if mode == VerifierEnvironmentMode.SEPARATE:
+                 step_result.verifier_result = await self._run_separate_verifier(
++                    target=step_result,
+                     key=step.name,
+                     timeout_sec=self._step_verifier_timeout_sec(step),
+                     artifacts_dir=artifacts_dir,
+@@ -949,6 +950,7 @@ class Trial(ABC):
+                 # consumes the flag before the next agent phase.
+                 self._shared_verifier_dirs_need_reset = True
+                 step_result.verifier_result = await self._run_shared_verifier(
++                    target=step_result,
+                     timeout_sec=self._step_verifier_timeout_sec(step),
+                     user=user,
+                     env=step.verifier.env or None,
+@@ -1026,7 +1028,11 @@ class Trial(ABC):
+         return self.task.config.verifier.user
+
+     async def _verify_with_timeout(
+-        self, verifier: BaseVerifier, timeout_sec: float | None
++        self,
++        verifier: BaseVerifier,
++        timeout_sec: float | None,
++        *,
++        target: TrialResult | StepResult,
+     ) -> VerifierResult:
+         try:
+             return await wait_for_real_time(verifier.verify(), timeout=timeout_sec)
+@@ -1036,10 +1042,16 @@ class Trial(ABC):
+             raise VerifierTimeoutError(
+                 f"Verifier execution timed out after {timeout_sec} seconds"
+             ) from exc
++        finally:
++            evidence = verifier._verifier_command_execution
++            target.verifier_execution = (
++                evidence if isinstance(evidence, VerifierExecution) else None
++            )
+
+     async def _run_shared_verifier(
+         self,
+         *,
++        target: TrialResult | StepResult,
+         timeout_sec: float | None,
+         user: str | int | None,
+         env: dict[str, str] | None = None,
+@@ -1066,11 +1078,14 @@ class Trial(ABC):
+                 with self._log_context(
+                     "verification", self.agent_environment, step_name
+                 ):
+-                    return await self._verify_with_timeout(verifier, timeout_sec)
++                    return await self._verify_with_timeout(
++                        verifier, timeout_sec, target=target
++                    )
+
+     async def _run_separate_verifier(
+         self,
+         *,
++        target: TrialResult | StepResult,
+         key: str,
+         timeout_sec: float | None,
+         artifacts_dir: Path,
+@@ -1136,7 +1151,9 @@ class Trial(ABC):
+                     phase_policy=plan.verifier_phase,
+                 ):
+                     with self._log_context("verification", target_env, step_name):
+-                        return await self._verify_with_timeout(verifier, timeout_sec)
++                        return await self._verify_with_timeout(
++                            verifier, timeout_sec, target=target
++                        )
+
+     @contextlib.asynccontextmanager
+     async def _separate_verifier_env(
+diff --git a/src/harbor/verifier/base.py b/src/harbor/verifier/base.py
+index 1b58cf9..ea96238 100644
+--- a/src/harbor/verifier/base.py
++++ b/src/harbor/verifier/base.py
+@@ -7,13 +7,15 @@ from typing import Any
+ from harbor.environments.base import BaseEnvironment
+ from harbor.models.task.task import Task
+ from harbor.models.trial.paths import TrialPaths
+-from harbor.models.verifier.result import VerifierResult
++from harbor.models.verifier.result import VerifierExecution, VerifierResult
+ from harbor.utils.logger import logger as global_logger
+
+
+ class BaseVerifier(ABC):
+     """Base class for Harbor verifiers."""
+
++    _verifier_command_execution: VerifierExecution | None = None
++
+     def __init__(
+         self,
+         *,
+diff --git a/src/harbor/verifier/verifier.py b/src/harbor/verifier/verifier.py
+index 08d392d..12a0fbc 100644
+--- a/src/harbor/verifier/verifier.py
++++ b/src/harbor/verifier/verifier.py
+@@ -1,3 +1,4 @@
++import asyncio
+ from typing import override
+ import json
+ import logging
+@@ -8,7 +9,7 @@ from harbor.environments.base import BaseEnvironment
+ from harbor.models.task.config import TaskOS
+ from harbor.models.task.task import Task
+ from harbor.models.trial.paths import EnvironmentPaths, TrialPaths
+-from harbor.models.verifier.result import VerifierResult
++from harbor.models.verifier.result import VerifierExecution, VerifierResult
+ from harbor.verifier.base import BaseVerifier
+ from harbor.utils.env import resolve_env_vars
+ from harbor.utils.file_staging import selected_directory
+@@ -202,6 +203,7 @@ class Verifier(BaseVerifier):
+         Returns:
+             (VerifierResult): The result of the verifier.
+         """
++        self._verifier_command_execution = None
+         env_paths = EnvironmentPaths.for_os(self.environment.os)
+         test_source_dirs, tests_source_dir, host_test_path = self._resolve_tests()
+
+@@ -267,10 +269,22 @@ class Verifier(BaseVerifier):
+
+         # Runs as ``environment.default_user``, which the caller must set to the
+         # effective verifier user (step-level override or task-level fallback).
+-        await self.environment.exec(
+-            command=command,
+-            env=env,
+-        )
++        try:
++            result = await self.environment.exec(command=command, env=env)
++        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
++            self._verifier_command_execution = VerifierExecution(
++                state="interrupted", error_type=type(exc).__name__
++            )
++            raise
++        except Exception as exc:
++            self._verifier_command_execution = VerifierExecution(
++                state="error", error_type=type(exc).__name__
++            )
++            raise
++        else:
++            self._verifier_command_execution = VerifierExecution(
++                state="returned", return_code=result.return_code
++            )
+
+         if not self.environment.is_path_mounted(
+             env_paths.verifier_dir, self.trial_paths.verifier_dir

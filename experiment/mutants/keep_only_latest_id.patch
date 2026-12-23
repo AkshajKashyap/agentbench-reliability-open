@@ -1,0 +1,9 @@
+--- a/ledger.py
++++ b/ledger.py
+@@ -32,5 +32,6 @@
+         else:
+             status = "insufficient_funds"
+
++        self._transactions.clear()
+         self._transactions[tx_id] = (request, status)
+         return status

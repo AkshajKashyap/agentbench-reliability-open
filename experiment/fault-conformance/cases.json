@@ -1,0 +1,22 @@
+[
+  {"id":"ok", "split":"development", "stage":"healthy", "cause":"none", "detectable":false, "enters":true, "score":1},
+  {"id":"valid-zero", "split":"held-out", "stage":"healthy", "cause":"none", "detectable":false, "enters":true, "score":0},
+  {"id":"missing-cwd", "split":"development", "stage":"readiness", "cause":"cwd_missing", "detectable":true, "enters":false, "score":null},
+  {"id":"file-cwd", "split":"held-out", "stage":"readiness", "cause":"cwd_not_directory", "detectable":true, "enters":false, "score":null},
+  {"id":"denied-cwd", "split":"held-out", "stage":"readiness", "cause":"cwd_not_searchable", "detectable":true, "enters":false, "score":null},
+  {"id":"invalid-user", "split":"development", "stage":"readiness", "cause":"execution_user_missing", "detectable":true, "enters":false, "score":null},
+  {"id":"invalid-image", "split":"development", "stage":"startup", "cause":"invalid_image_reference", "detectable":true, "enters":false, "score":null},
+  {"id":"startup-entrypoint", "split":"development", "stage":"startup", "cause":"missing_container_entrypoint", "detectable":true, "enters":false, "score":null},
+  {"id":"missing-command", "split":"development", "stage":"agent", "cause":"missing_workload_command", "detectable":false, "enters":true, "score":null},
+  {"id":"invalid-interpreter", "split":"held-out", "stage":"agent", "cause":"missing_solution_interpreter", "detectable":true, "enters":false, "score":null},
+  {"id":"agent-crash", "split":"development", "stage":"agent", "cause":"process_terminated", "detectable":false, "enters":true, "score":1},
+  {"id":"agent-timeout", "split":"development", "stage":"agent", "cause":"agent_timeout", "detectable":false, "enters":true, "score":1},
+  {"id":"verifier-exit", "split":"development", "stage":"verification", "cause":"verifier_nonzero", "detectable":false, "enters":true, "score":null},
+  {"id":"verifier-timeout", "split":"development", "stage":"verification", "cause":"verifier_timeout", "detectable":false, "enters":true, "score":null},
+  {"id":"missing-reward", "split":"held-out", "stage":"reward", "cause":"reward_missing", "detectable":false, "enters":true, "score":null},
+  {"id":"malformed-reward", "split":"held-out", "stage":"reward", "cause":"reward_malformed", "detectable":false, "enters":true, "score":null},
+  {"id":"denied-command", "split":"follow-up", "stage":"agent", "cause":"workload_execute_permission", "detectable":false, "enters":true, "score":null},
+  {"id":"ok-shared", "split":"verifier-evidence", "stage":"healthy", "cause":"none", "detectable":false, "enters":true, "score":1},
+  {"id":"verifier-exit-after-reward", "split":"verifier-evidence", "stage":"verification", "cause":"verifier_nonzero", "detectable":false, "enters":true, "score":1},
+  {"id":"verifier-bootstrap-error", "split":"verifier-evidence", "stage":"verification", "cause":"missing_verifier_container_entrypoint", "detectable":false, "enters":true, "score":null}
+]

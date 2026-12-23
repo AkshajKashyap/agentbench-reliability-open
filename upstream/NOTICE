@@ -1,0 +1,10 @@
+Harbor patch attribution
+
+The files harbor-verifier-execution.patch and harbor-verifier-execution-tests.patch
+contain material derived from Harbor, licensed under Apache License, Version 2.0.
+The patches modify Harbor's verifier command-outcome handling and its regression
+tests. The upstream license is retained in this directory.
+
+Upstream project: https://github.com/harbor-framework/harbor
+Reviewed source: https://github.com/harbor-framework/harbor/tree/4d8e77730d434efd7bc1d6fb2a8a70b87bc86e25
+Related design RFC: https://github.com/harbor-framework/harbor/pull/4996

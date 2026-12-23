@@ -1,0 +1,265 @@
+diff --git a/tests/unit/test_trial_verifier_separate.py b/tests/unit/test_trial_verifier_separate.py
+index f5c4bef..5c71c15 100644
+--- a/tests/unit/test_trial_verifier_separate.py
++++ b/tests/unit/test_trial_verifier_separate.py
+@@ -2,6 +2,7 @@
+
+ import asyncio
+ import contextlib
++import json
+ import logging
+ import re
+ import shutil
+@@ -22,6 +23,7 @@ from harbor.models.trial.config import (
+     TrialConfig,
+     VerifierConfig,
+ )
++from harbor.models.trial.paths import TrialPaths
+ from harbor.models.trial.result import AgentInfo
+ from harbor.models.task.config import TaskConfig, TaskOS
+ from harbor.trial.errors import EnvironmentStartTimeoutError
+@@ -198,6 +200,8 @@ async def _run_trial(
+     fake_create,
+     trial_name: str = "",
+     environment: EnvironmentConfig | None = None,
++    *,
++    seed_reward: bool = True,
+ ):
+     config = TrialConfig(
+         task=TrialTaskConfig(path=task_dir),
+@@ -231,7 +235,8 @@ async def _run_trial(
+         # Simulate the reward file being written into the verifier env's
+         # mounted dir.
+         trial.paths.verifier_dir.mkdir(parents=True, exist_ok=True)
+-        trial.paths.reward_text_path.write_text("1.0")
++        if seed_reward:
++            trial.paths.reward_text_path.write_text("1.0")
+         await trial.run()
+         return trial
+
+@@ -239,6 +244,48 @@ async def _run_trial(
+ class TestSingleStepSeparateVerifierLifecycle:
+     """A single-step trial with [verifier.environment] uses a separate env."""
+
++    @pytest.mark.parametrize(
++        ("return_code", "writes_reward"), [(0, False), (9, False), (9, True)]
++    )
++    async def test_finalized_result_preserves_verifier_command_outcome(
++        self, tmp_path, return_code, writes_reward
++    ):
++        task_dir = _single_step_task_with_separate_verifier(tmp_path)
++        trials_dir = tmp_path / "trials"
++        trial_name = "verifier-outcome"
++        paths = TrialPaths(trial_dir=trials_dir / trial_name)
++        verifier_env = _stock_mock_env()
++
++        async def exec_command(command, **kwargs):
++            if "/tests/test.sh" not in command:
++                return ExecResult(return_code=0)
++            if writes_reward:
++                paths.reward_text_path.write_text("1.0")
++            return ExecResult(return_code=return_code)
++
++        verifier_env.exec.side_effect = exec_command
++        factory, _ = _make_factory_recorder(_stock_mock_env(), [verifier_env])
++        trial = await _run_trial(
++            task_dir, trials_dir, factory, trial_name=trial_name, seed_reward=False
++        )
++        result = json.loads(trial.paths.result_path.read_text())
++
++        assert result["finished_at"] is not None
++        assert result["verifier_execution"] == {
++            "state": "returned",
++            "return_code": return_code,
++            "error_type": None,
++        }
++        assert result["reward_valid"] is writes_reward
++        if writes_reward:
++            assert result["verifier_result"] == {"rewards": {"reward": 1.0}}
++            assert result["exception_info"] is None
++        else:
++            assert result["verifier_result"] is None
++            assert (
++                result["exception_info"]["exception_type"] == "RewardFileNotFoundError"
++            )
++
+     @pytest.mark.parametrize("prebuilt", [False, True])
+     async def test_agent_environment_fallback_uploads_tests(self, tmp_path, prebuilt):
+         task_dir = _single_step_task_with_separate_verifier(tmp_path)
+diff --git a/tests/unit/test_verifier.py b/tests/unit/test_verifier.py
+index 7a71bb2..df67a26 100644
+--- a/tests/unit/test_verifier.py
++++ b/tests/unit/test_verifier.py
+@@ -13,8 +13,10 @@ from harbor.environments.base import BaseEnvironment, ExecResult
+ from harbor.models.task.config import TaskOS
+ from harbor.models.task.task import Task
+ from harbor.models.trial.paths import TrialPaths
++from harbor.models.verifier.result import VerifierExecution
+ from harbor.verifier.verifier import (
+     AddTestsDirError,
++    DownloadVerifierDirError,
+     RewardFileNotFoundError,
+     Verifier,
+     VerifierOutputParseError,
+@@ -62,6 +64,93 @@ def _create_windows_task_dir(root: Path) -> Path:
+     return task_dir
+
+
++@pytest.mark.parametrize(
++    ("return_code", "reward_text", "error"),
++    [
++        (0, "0", None),
++        (9, "1", None),
++        (0, None, RewardFileNotFoundError),
++        (9, None, RewardFileNotFoundError),
++        (0, "malformed", VerifierOutputParseError),
++    ],
++)
++async def test_verifier_preserves_exec_result_without_changing_rewards(
++    tmp_path, return_code, reward_text, error
++):
++    task = Task(_create_task_dir(tmp_path))
++    paths = TrialPaths(trial_dir=tmp_path / "trial")
++    paths.mkdir()
++    env = MagicMock(spec=BaseEnvironment)
++    env.os = TaskOS.LINUX
++    env.is_path_mounted.return_value = True
++
++    async def exec_command(command, **kwargs):
++        if "env" not in kwargs:
++            return ExecResult(return_code=0)
++        if reward_text is not None:
++            paths.reward_text_path.write_text(reward_text)
++        return ExecResult(return_code=return_code)
++
++    env.exec.side_effect = exec_command
++    verifier = Verifier(task=task, trial_paths=paths, environment=env)
++    if error is None:
++        assert (await verifier.verify()).rewards == {"reward": float(reward_text)}
++    else:
++        with pytest.raises(error):
++            await verifier.verify()
++    assert verifier._verifier_command_execution == VerifierExecution(
++        state="returned", return_code=return_code
++    )
++
++
++@pytest.mark.parametrize(
++    ("error", "state"),
++    [(ConnectionError, "error"), (asyncio.CancelledError, "interrupted")],
++)
++async def test_verifier_does_not_invent_an_exit_status(tmp_path, error, state):
++    task = Task(_create_task_dir(tmp_path))
++    paths = TrialPaths(trial_dir=tmp_path / "trial")
++    paths.mkdir()
++    env = MagicMock(spec=BaseEnvironment)
++    env.os = TaskOS.LINUX
++    env.is_path_mounted.return_value = True
++
++    async def exec_command(command, **kwargs):
++        if "env" in kwargs:
++            raise error()
++        return ExecResult(return_code=0)
++
++    env.exec.side_effect = exec_command
++    verifier = Verifier(task=task, trial_paths=paths, environment=env)
++    with pytest.raises(error):
++        await verifier.verify()
++    assert verifier._verifier_command_execution == VerifierExecution(
++        state=state, error_type=error.__name__
++    )
++
++
++async def test_verifier_keeps_return_code_when_downloading_logs_fails(tmp_path):
++    task = Task(_create_task_dir(tmp_path))
++    paths = TrialPaths(trial_dir=tmp_path / "trial")
++    paths.mkdir()
++    env = MagicMock(spec=BaseEnvironment)
++    env.os = TaskOS.LINUX
++    env.is_path_mounted.return_value = False
++
++    async def exec_command(command, **kwargs):
++        return ExecResult(return_code=9 if "env" in kwargs else 0)
++
++    env.exec.side_effect = exec_command
++    env.download_dir.side_effect = ConnectionError("log download failed")
++    verifier = Verifier(task=task, trial_paths=paths, environment=env)
++
++    with pytest.raises(DownloadVerifierDirError):
++        await verifier.verify()
++    assert verifier._verifier_command_execution == VerifierExecution(
++        state="returned", return_code=9
++    )
++
++
+ class TestVerifierRewardCleanup:
+     @pytest.mark.parametrize("reward_file", ["reward.txt", "reward.json", None])
+     @pytest.mark.parametrize("stale_rewards", [True, False])
+@@ -153,6 +242,7 @@ class TestVerifierRewardCleanup:
+         ):
+             await verifier.verify()
+
++        assert verifier._verifier_command_execution is None
+         env.exec.assert_awaited_once()
+         env.upload_dir.assert_not_awaited()
+         env.download_dir.assert_not_awaited()
+diff --git a/tests/unit/trial/test_deadline.py b/tests/unit/trial/test_deadline.py
+index e628588..938986e 100644
+--- a/tests/unit/trial/test_deadline.py
++++ b/tests/unit/trial/test_deadline.py
+@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
+ import pytest
+
+ from harbor.models.trial.result import StepResult
++from harbor.models.verifier.result import VerifierExecution
+ from harbor.trial import deadline
+ from harbor.trial.deadline import sleep_aware_clock, wait_for_real_time
+ from harbor.trial.errors import (
+@@ -194,9 +195,46 @@ async def test_verifier_times_out_after_simulated_suspend(tmp_path, simulated_su
+     verifier = AsyncMock()
+     # Monotonic time alone would let this finish well inside the limit.
+     verifier.verify = Sleeper(0.5)
++    verifier._verifier_command_execution = None
++    target = StepResult(step_name="verify")
+
+     with pytest.raises(VerifierTimeoutError, match="after 60 seconds"):
+-        await trial._verify_with_timeout(verifier, timeout_sec=60)
++        await trial._verify_with_timeout(verifier, timeout_sec=60, target=target)
++    assert target.verifier_execution is None
++
++
++@pytest.mark.parametrize(
++    "error", [FileNotFoundError, asyncio.CancelledError, TimeoutError]
++)
++async def test_verifier_execution_survives_failure_and_serialization(tmp_path, error):
++    trial = _phase_trial(tmp_path, simulated_user=False)
++    verifier = AsyncMock()
++    verifier._verifier_command_execution = VerifierExecution(
++        state="returned", return_code=9
++    )
++    verifier.verify = AsyncMock(side_effect=error)
++    target = StepResult(step_name="verify")
++
++    expected_error = VerifierTimeoutError if error is TimeoutError else error
++    with pytest.raises(expected_error):
++        await trial._verify_with_timeout(verifier, timeout_sec=None, target=target)
++
++    restored = StepResult.model_validate_json(target.model_dump_json())
++    assert restored.verifier_execution == verifier._verifier_command_execution
++    assert restored.verifier_result is None
++    assert "verifier_execution" not in StepResult(step_name="old").model_dump()
++
++
++async def test_legacy_custom_verifier_execution_attribute_is_ignored(tmp_path):
++    trial = _phase_trial(tmp_path, simulated_user=False)
++    verifier = AsyncMock(execution={"custom": "metadata"})
++    verifier.verify = AsyncMock(side_effect=FileNotFoundError("missing reward"))
++    target = StepResult(step_name="verify")
++
++    with pytest.raises(FileNotFoundError, match="missing reward"):
++        await trial._verify_with_timeout(verifier, timeout_sec=None, target=target)
++
++    assert "verifier_execution" not in target.model_dump()
+
+
+ async def test_agent_times_out_after_simulated_suspend(tmp_path, simulated_suspend):

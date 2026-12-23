@@ -1,0 +1,11 @@
+--- a/ledger.py
++++ b/ledger.py
+@@ -30,7 +30,7 @@
+             self._balances[destination] += amount
+             status = "applied"
+         else:
+-            status = "insufficient_funds"
++            return "insufficient_funds"
+
+         self._transactions[tx_id] = (request, status)
+         return status
